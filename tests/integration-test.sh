@@ -213,13 +213,19 @@ jq -n '{tool_input: {command: "ls -la"}}' | PATH="$nojq" /bin/bash "$GUARD" 2>/d
 jq -n '{tool_input: {command: "git commit -m x"}}' | PATH="$nojq" /bin/bash "$GUARD" 2>/dev/null \
   && fail "no jq: a commit went through unscanned" || pass "no jq: commits are blocked"
 # Stub gitleaks: any added line containing FAKE_SECRET is a finding at that line.
+# `docker info` reads no stdin, so it exits 0 like a reachable daemon. DOCKER_DOWN=1
+# makes every call exit 1, as the real CLI does when the daemon is unreachable.
+stub_docker() {
 cat > "$HOME/.local/bin/docker" <<'STUB'
 #!/bin/sh
-n="$(awk '/FAKE_SECRET/ { print NR; exit }')"
+[ "${DOCKER_DOWN:-}" = 1 ] && { echo "failed to connect to the docker API" >&2; exit 1; }
+n="$(LC_ALL=C awk '/FAKE_SECRET/ { print NR; exit }')"
 [ -z "$n" ] && { echo '[]'; exit 0; }
 echo "[{\"StartLine\": $n, \"RuleID\": \"fake-rule\"}]"; exit 1
 STUB
 chmod +x "$HOME/.local/bin/docker"
+}
+stub_docker
 allows 'ls -la'
 allows 'git commit -m x'
 echo 'token=FAKE_SECRET' > "$gl/leak.txt"
@@ -253,6 +259,17 @@ git -C "$gl" tag v1; git -C "$gl" checkout -q -; git -C "$gl" reflog expire --ex
 blocks 'git push origin v1'                 # tag outside every branch
 fresh; echo 'token=FAKE_SECRET' > "$gl/leak.txt"; git -C "$gl" add leak.txt; git -C "$gl" commit -q -m leak
 blocks "git push $WORK/elsewhere.git main"   # no remote configured, push to a URL
+# One NUL byte makes git call a file binary and GNU grep print "binary file matches"
+# instead of the lines: either one alone let a secret through unscanned.
+fresh; printf 'token=FAKE_SECRET\n\000\n' > "$gl/nul.txt"
+blocks 'git add -A && git commit -m x'       # untracked file, read by sed
+git -C "$gl" add nul.txt
+blocks 'git commit -m x'                     # staged binary file, read by git diff
+git -C "$gl" commit -q -m nul; git init -q --bare "$WORK/gl-remote.git"; git -C "$gl" remote add origin "$WORK/gl-remote.git"
+blocks 'git push'                            # unpushed binary file, read by git log
+fresh; echo clean > "$gl/clean.txt"; git -C "$gl" add clean.txt
+DOCKER_DOWN=1 hook 'git commit -m x' && fail "daemon down: commit went through" \
+  || { grep -q 'daemon is not reachable' "$WORK/guard.err" && pass "daemon down: blocked as a scan that cannot run, not as a finding" || fail "daemon-down message: $(cat "$WORK/guard.err")"; }
 rm "$HOME/.local/bin/docker"
 
 note "zshrc regressions"
@@ -391,6 +408,7 @@ rm -rf "$HOME/.claude-memory"; mv "$WORK/memory.saved" "$HOME/.claude-memory"
 
 note "claude-memory-sync: two VMs, one remote"
 SYNC="$HOME/.local/bin/claude-memory-sync"
+stub_docker   # push secret-scans first
 A="$HOME/.claude-memory"; B="$WORK/vmB"
 git clone -q "$FAKE_MEMORY_REMOTE" "$B" 2>/dev/null; mkdir -p "$B/memory"
 cp "$A/.gitattributes" "$B/.gitattributes"
