@@ -70,22 +70,25 @@ for t in "${!scan[@]}"; do
   fi
   git -C "$t" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue   # git itself will fail
   command -v docker >/dev/null 2>&1 || { echo "Blocked: the secret scan needs docker." >&2; exit 2; }
+  # With no daemon the docker CLI exits 1, the code gitleaks uses for a finding.
+  timeout 20 docker info >/dev/null 2>&1 </dev/null \
+    || { echo "Blocked: the secret scan needs docker, and the Docker daemon is not reachable." >&2; exit 2; }
 
   # Added lines only, keeping "+++ <file>" headers so findings can be traced to a file.
   stream=$(mktemp); err=$(mktemp); chmod 600 "$stream" "$err"
   ( cd "$t" || exit
     if [[ "$kinds" == *commit* ]]; then
-      git diff --no-color --cached
-      git diff --no-color
+      git diff --text --no-color --cached
+      git diff --text --no-color
       if [[ "$kinds" == *add* ]]; then
         git ls-files --others --exclude-standard -z | xargs -0 -r -n1 sh -c 'echo "+++ b/$1"; sed "s/^/+/" -- "$1"' _
       fi
     fi
     # With no remote at all (push to a URL), that is the whole history.
     if [[ "$kinds" == *push* ]]; then
-      git log -p --no-color HEAD --branches --tags --not --remotes 2>/dev/null
+      git log -p --text --no-color HEAD --branches --tags --not --remotes 2>/dev/null
     fi
-  ) | grep '^+' > "$stream"
+  ) | grep -a '^+' > "$stream"   # -a: one NUL byte would otherwise empty the stream
 
   report=$(docker run --rm -i --network none "$GITLEAKS_IMAGE" stdin --redact --no-banner \
              --log-level error --report-format json --report-path - < "$stream" 2>"$err")
@@ -93,7 +96,7 @@ for t in "${!scan[@]}"; do
   case $rc in
     0) ;;
     1) where=$(jq -r '.[] | "\(.StartLine) \(.RuleID)"' <<<"$report" | while read -r line rule; do
-               printf '%s (%s)\n' "$(head -n "$line" "$stream" | grep '^+++ ' | tail -1 | sed 's#^+++ [ab]/##')" "$rule"
+               printf '%s (%s)\n' "$(head -n "$line" "$stream" | grep -a '^+++ ' | tail -1 | sed 's#^+++ [ab]/##')" "$rule"
              done | sort -u)
        printf 'Blocked: gitleaks found secrets in what this would commit/push from %s:\n%s\nDo not open or print these files; tell the user so they can remove the secret.\n' "$t" "$where" >&2
        rm -f "$stream" "$err"; exit 2 ;;
