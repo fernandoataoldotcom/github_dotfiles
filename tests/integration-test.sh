@@ -457,6 +457,43 @@ mkdir -p "$WORK/novcs"; out="$(cd "$WORK/novcs" && CLAUDE_MEMORY_DIR="$A" "$SYNC
 grep -q 'not Code, UI or Duet.*Tell the user' <<<"$out" \
   && pass "start without a surface tells the session (push-async hides stderr)" || fail "start printed: $out"
 
+note "claude-memory-sync: secret scan and failed syncs"
+FA="$A/.git/claude-memory-sync-failed"; FB="$B/.git/claude-memory-sync-failed"
+[ "$(grep -m1 '^GITLEAKS_IMAGE=' "$REPO/claude-gitleaks-guard")" = "$(grep -m1 '^GITLEAKS_IMAGE=' "$REPO/claude-memory-sync")" ] \
+  && pass "sync and guard pin the same gitleaks image" || fail "the two gitleaks pins differ"
+CLAUDE_MEMORY_DIR="$A" "$SYNC" push 2>/dev/null; before="$(git -C "$FAKE_MEMORY_REMOTE" rev-parse main)"
+# A NUL byte makes git treat the file as binary: the scan must still see its lines.
+printf 'token=FAKE_SECRET\n\000\n' > "$A/memory/leak.md"
+CLAUDE_MEMORY_DIR="$A" "$SYNC" push 2>/dev/null
+[ "$(git -C "$FAKE_MEMORY_REMOTE" rev-parse main)" = "$before" ] && grep -q 'gitleaks found a secret.*memory/leak.md' "$FA" \
+  && pass "secret in memory (in a file git calls binary): push held, file named" || fail "secret push: $(cat "$FA" 2>/dev/null)"
+out="$(cd "$WORK/novcs" && CLAUDE_MEMORY_SURFACE=Code CLAUDE_MEMORY_DIR="$A" "$SYNC" start 2>/dev/null)"
+grep -q 'WARNING: memory is not syncing.*Tell the user.*gitleaks found a secret' <<<"$out" \
+  && pass "start reports the held push to the session" || fail "start printed: $out"
+[ -s "$FA" ] && pass "a successful pull does not clear a held push" || fail "pull cleared the held push"
+rm "$A/memory/leak.md"; git -C "$A" reset -q --soft '@{u}'   # the fix the message gives
+CLAUDE_MEMORY_DIR="$A" "$SYNC" push 2>/dev/null
+if git -C "$FAKE_MEMORY_REMOTE" log -p --text main | grep -q FAKE_SECRET; then fail "the secret reached the remote"; fi
+[ ! -e "$FA" ] && [ "$(git -C "$A" rev-list --count '@{u}..HEAD')" = 0 ] \
+  && pass "after the documented fix: pushed without the secret, warning cleared" || fail "after the fix: $(cat "$FA" 2>/dev/null)"
+echo h > "$A/memory/h.md"; before="$(git -C "$FAKE_MEMORY_REMOTE" rev-parse main)"
+rm "$HOME/.local/bin/docker"; CLAUDE_MEMORY_DIR="$A" "$SYNC" push 2>/dev/null
+[ "$(git -C "$FAKE_MEMORY_REMOTE" rev-parse main)" = "$before" ] && grep -q 'needs docker, which is not installed' "$FA" \
+  && pass "no docker: push held, not sent unscanned" || fail "no docker: $(cat "$FA" 2>/dev/null)"
+stub_docker; DOCKER_DOWN=1 CLAUDE_MEMORY_DIR="$A" "$SYNC" push 2>/dev/null
+[ "$(git -C "$FAKE_MEMORY_REMOTE" rev-parse main)" = "$before" ] && grep -q 'daemon is not reachable' "$FA" \
+  && pass "daemon down: push held as a scan that cannot run, not as a finding" || fail "daemon down: $(cat "$FA" 2>/dev/null)"
+CLAUDE_MEMORY_DIR="$A" "$SYNC" push 2>/dev/null
+git -C "$FAKE_MEMORY_REMOTE" cat-file -e main:memory/h.md && [ ! -e "$FA" ] \
+  && pass "docker back: pushed, warning cleared" || fail "docker back: $(cat "$FA" 2>/dev/null)"
+echo one > "$A/memory/conf.md"; CLAUDE_MEMORY_DIR="$A" "$SYNC" push; CLAUDE_MEMORY_DIR="$B" "$SYNC" pull
+echo A2 > "$A/memory/conf.md"; CLAUDE_MEMORY_DIR="$A" "$SYNC" push
+echo B2 > "$B/memory/conf.md"; CLAUDE_MEMORY_DIR="$B" "$SYNC" push 2>/dev/null
+grep -q "rebase onto the remote failed.*CONFLICT.*pull --rebase', resolve the conflict" "$FB" \
+  && pass "conflicting edits on two VMs: recorded with git's reason and how to fix it" || fail "conflict: $(cat "$FB" 2>/dev/null)"
+git -C "$B" fetch -q; git -C "$B" reset -q --hard '@{u}'; CLAUDE_MEMORY_DIR="$B" "$SYNC" push 2>/dev/null
+[ ! -e "$FB" ] && pass "nothing left to push: warning cleared" || fail "warning stayed: $(cat "$FB")"
+
 note "claude-memory-sync: Claude Code version check"
 vbin="$WORK/vbin"; mkdir -p "$vbin" "$WORK/novcs"
 printf '#!/bin/sh\necho "$FAKE_CLAUDE_VERSION (Claude Code)"\n' > "$vbin/claude"; chmod +x "$vbin/claude"
@@ -536,6 +573,19 @@ grep -q 'website detail' <<<"$(ctx "$(tch t1 Read "$ws" "$ws/website/a" "")")" \
 c="$(ctx "$(tch t3 Read "$ws" "$ws/website/a" "")")"
 (( ${#c} < 10000 )) && grep -q "^\[Cut at 8000 characters. Read .*website.md for the rest" <<<"$c" \
   && pass "long notes: cut under Claude Code's 10,000-character cap, with a pointer to the file" || fail "long notes: ${#c} chars"
+echo '# rules' > "$ws/lead-capture/CLAUDE.md"; echo '# agents' > "$ws/website/AGENTS.md"
+c="$(ctx "$(tch t4 Read "$ws" "$ws/lead-capture/x" "")")"
+grep -q 'lead-capture has its own CLAUDE.md =====' <<<"$c" && grep -q 'tell the user and ask which one wins' <<<"$c" \
+  && pass "repo with a CLAUDE.md and no notes: points to it" || fail "CLAUDE.md pointer: $c"
+c="$(ctx "$(tch t4 Read "$ws" "$ws/website/a" "")")"
+grep -q 'website has its own AGENTS.md =====' <<<"$c" && grep -q 'line 1 of a long notes file' <<<"$c" && (( ${#c} < 10000 )) \
+  && pass "repo with an AGENTS.md and notes: pointer and notes, under the cap" || fail "AGENTS.md pointer: ${#c} chars"
+[ -z "$(tch t4 Read "$ws" "$ws/website/b" "")" ] && pass "pointer added once per session" || fail "pointer added twice"
+grep -q 'has its own AGENTS.md' <<<"$(cd "$ws/website" && "$SYNC" notes)" \
+  && pass "started inside a repo: points to its AGENTS.md" || fail "in-repo start: no pointer"
+grep -q 'has its own' <<<"$(cd "$ws/tenant/deployment-configurations" && "$SYNC" notes)" \
+  && fail "pointer for a repo without its own files" || pass "repo without its own files: no pointer"
+rm "$ws/lead-capture/CLAUDE.md" "$ws/website/AGENTS.md"
 unset XDG_CACHE_HOME
 
 note "claude-memory-sync: daily priority check"

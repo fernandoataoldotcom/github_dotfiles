@@ -17,8 +17,11 @@
 #   claude-memory-sync start        pull, then print the notes for the repo in $PWD
 #                                   (or an index of the repos up to two levels inside
 #                                   $PWD), print today's priority (or tell the session to
-#                                   ask for it first), and flag a Claude Code update no
-#                                   VM has seen
+#                                   ask for it first), report a failed or held sync,
+#                                   point to a repo's own CLAUDE.md or AGENTS.md, and
+#                                   flag a Claude Code update no VM has seen
+#   (push secret-scans unpushed commits with gitleaks and holds the push on a finding
+#   or when the scan cannot run)
 #   claude-memory-sync notes        print the notes (or the index) only
 #   claude-memory-sync touch        PreToolUse hook: add the notes for a repo the tool
 #                                   call works in, once per session, and log the load
@@ -67,16 +70,58 @@ commit_local() {
     || warn "commit failed; changes stay in the working tree."
 }
 
+# push-async runs detached with stderr discarded, so a failed sync is also recorded here.
+# `start` prints it into the session, and only a sync that leaves nothing unpushed
+# clears it, so a held push keeps being reported until someone fixes it.
+FAILED="${DIR}/.git/claude-memory-sync-failed"
+failed() { print -r -- "$1" > "$FAILED" 2>/dev/null; warn "$1"; }
+# The line of git's output that says what went wrong; a timeout prints nothing.
+reason() {
+  local l; l="$(print -r -- "$1" | grep -a -m1 -E '^(fatal|error|CONFLICT)')"
+  [[ -n "$l" ]] || l="${${(f)1}[-1]}"
+  print -r -- "${l:-no output (timed out?)}"
+}
+
+SYNC_ERR=""
 rebase_on_remote() {
-  g pull --rebase --autostash --quiet 2>/dev/null && return 0
+  local out; out="$(g pull --rebase --autostash --quiet 2>&1)" && return 0
   g rebase --abort 2>/dev/null
+  SYNC_ERR="$(reason "$out")"
+  [[ "$out" == *CONFLICT* ]] && SYNC_ERR+=". With the user: run 'git -C ${DIR} pull --rebase', resolve the conflict, then start a new session"
   return 1
 }
 
 pull() {
   surface_warn
   commit_local
-  rebase_on_remote || warn "pull failed (offline, empty remote or conflict); using the local copy."
+  rebase_on_remote || failed "pull failed, using the local copy: ${SYNC_ERR}"
+}
+
+# Same pinned image as the gitleaks guard (~/.claude/hooks/gitleaks-guard.sh); the test
+# checks the two pins match. That hook only sees git commands Claude runs, not this script.
+GITLEAKS_IMAGE="ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+# Secret-scan the commits no remote has yet. Fails closed: no scan, no push.
+scan_unpushed() {
+  if ! command -v docker >/dev/null 2>&1; then
+    failed "push held: the secret scan needs docker, which is not installed."; return 1
+  fi
+  # With no daemon the docker CLI exits 1, the code gitleaks uses for a finding.
+  if ! timeout 20 docker info >/dev/null 2>&1 </dev/null; then
+    failed "push held: the secret scan needs docker, and the Docker daemon is not reachable."; return 1
+  fi
+  # -a: one NUL byte would otherwise turn grep's output into "binary file matches".
+  # A long timeout: a VM's first scan also pulls the image.
+  local rc
+  g log -p --text --no-color HEAD --not --remotes | grep -a '^+' \
+    | timeout 300 docker run --rm -i --network none "$GITLEAKS_IMAGE" stdin \
+        --redact --no-banner --log-level error >/dev/null 2>&1
+  rc=$?
+  case $rc in
+    (0) return 0 ;;
+    (1) failed "push held: gitleaks found a secret in unpushed memory (files: ${(j:, :)${(f)$(g log --name-only --format= HEAD --not --remotes | sort -u)}}). Do not open or print these files. With the user: remove the secret, run 'git -C ${DIR} reset --soft @{u}' so the commits that hold it are made again, and the next sync scans again." ;;
+    (*) failed "push held: the secret scan failed to run (exit ${rc})." ;;
+  esac
+  return 1
 }
 
 push() {
@@ -85,10 +130,13 @@ push() {
   g rev-parse --verify -q HEAD >/dev/null 2>&1 || return 0        # nothing committed yet
   # Cheap exit for the common case (runs after every turn): nothing new to send.
   if g rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
-    [[ -z "$(g rev-list '@{u}..HEAD' 2>/dev/null)" ]] && return 0
-    rebase_on_remote || { warn "rebase onto remote failed; keeping the local commit for next time."; return 0; }
+    [[ -z "$(g rev-list '@{u}..HEAD' 2>/dev/null)" ]] && { rm -f "$FAILED"; return 0; }
+    rebase_on_remote || { failed "rebase onto the remote failed, keeping the local commits for next time: ${SYNC_ERR}"; return 0; }
   fi
-  g push --quiet -u origin HEAD 2>/dev/null || warn "push failed; will retry on the next sync."
+  scan_unpushed || return 0
+  local out; out="$(g push --quiet -u origin HEAD 2>&1)" \
+    || { failed "push failed, will retry on the next sync: $(reason "$out")"; return 0; }
+  rm -f "$FAILED"
 }
 
 # <owner>/<repo> for the git repo at $1, from its origin; empty if it has none.
@@ -116,6 +164,17 @@ notes_text() {
   fi
   print -r -- "===== Notes for $1 ====="
   print -r -- "$body"
+}
+
+# A repo's own instruction files. We never add one, but some repos ship them, and the
+# private notes do not replace them. Claude Code never loads AGENTS.md, and loads a
+# CLAUDE.md below the folder a session started in only when it reads a file there.
+agent_files() {
+  local -a f=(); local n
+  for n in CLAUDE.md AGENTS.md; do [[ -f "$1/$n" ]] && f+=("$n"); done
+  (( ${#f} )) || return 0
+  print -r -- "===== $1 has its own ${(j: and :)f} ====="
+  print -r -- "Read the ones not already in your context before changing anything in this repo, and follow them. Where they conflict with the private notes or with memory, tell the user and ask which one wins."
 }
 
 # First line of a notes file that is not blank or a heading, for the index.
@@ -161,7 +220,11 @@ notes() {
     key="$(repo_key "$d")"; [[ -n "$key" ]] || continue
     if [[ -s "${DIR}/projects/${key}.md" ]]; then have+=("$key"); else missing+=("$key"); fi
   done
-  (( ${#have} + ${#missing} )) || return 0
+  if (( inrepo )); then
+    local own; own="$(agent_files "${dirs[1]}")"
+    [[ -n "$own" ]] && { print -r -- "$own"; print -r -- ""; }
+  fi
+  (( ${#have} + ${#missing} )) || { (( inrepo )) && mark "$1" "${dirs[1]}" ""; return 0; }
   print -r -- "Private project notes live in ${DIR}/projects/<owner>/<repo>.md (owner and repo in lowercase), outside the project repos and synced across VMs. Treat them like each repo's CLAUDE.md: edit those files to record durable, project-specific instructions (build/test commands, conventions), and never add a CLAUDE.md to a project itself unless asked."
   if (( inrepo )); then
     for key in "${have[@]}"; do
@@ -225,13 +288,15 @@ touch_repo() {
   if (( ! ${#roots} )) && [[ "$tool" == Bash && "$cmd" =~ '(git (add|commit|push|mv|rm)|sed -i|tee |[^0-9&]>)' ]]; then
     log_load "-" Bash-unresolved "$sid"
   fi
+  local own
   for root in "${roots[@]}"; do
     [[ -e "${sdir}/${root//\//%}" ]] && continue
-    key="$(repo_key "$root")"
+    key="$(repo_key "$root")"; own="$(agent_files "$root")"
     if [[ -z "$key" || ! -s "${DIR}/projects/${key}.md" ]]; then
+      [[ -n "$own" ]] && { out+="${out:+$'\n\n'}${own}"; (( used += ${#own} )); }
       mark "$sdir" "$root" "$key"; continue
     fi
-    text="$(notes_text "$key")"
+    text="$(notes_text "$key")"; [[ -n "$own" ]] && text="${own}"$'\n\n'"${text}"
     # Two repos in one call could pass the cap together; the rest load on a later call.
     (( used + ${#text} > NOTES_MAX + 1000 )) && continue
     out+="${out:+$'\n\n'}${text}"; (( used += ${#text} ))
@@ -364,7 +429,13 @@ case "${1:-}" in
     # with a file path and a 2,000-character preview, and the blocker must survive that.
     # In a subshell: a zsh error there (a read-only variable aborted it once) must not take
     # the notes and the version check down with it.
-    locked pull; ( priority_check "$sdir" ); notes "$sdir"; version_check
+    # A failed sync goes right after it, for the same reason.
+    locked pull; ( priority_check "$sdir" )
+    if [[ -s "$FAILED" ]]; then
+      print -r -- ""
+      print -r -- "WARNING: memory is not syncing (${FAILED}). Tell the user at the start of your first reply. Last error: $(<"$FAILED")"
+    fi
+    notes "$sdir"; version_check
     # push-async discards stderr, so a hook without a surface would never be noticed.
     if [[ -z "$SURFACE" ]]; then
       print -r -- ""
