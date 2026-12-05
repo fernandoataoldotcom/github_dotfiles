@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.10.0](https://github.com/fernandoataoldotcom/github_dotfiles/compare/v2.9.1...v2.10.0) (2026-12-05)
+
+
+### Features
+
+* **memory:** secret-scan memory before push, report failed syncs, point to a repo's own CLAUDE.md or AGENTS.md ([529636b](https://github.com/fernandoataoldotcom/github_dotfiles/commit/529636bc3e6c0b41c71a834d9b3951c18dd0c1b5))
+* **memory:** secret-scan memory before push, report failed syncs, point to a repo's own CLAUDE.md or AGENTS.md ([7fd1772](https://github.com/fernandoataoldotcom/github_dotfiles/commit/7fd1772cde3164682e39b2e93154255889d45062))
+
+
+### Bug Fixes
+
+* **gitleaks:** scan files that hold a NUL byte, and report an unreachable Docker daemon ([d340947](https://github.com/fernandoataoldotcom/github_dotfiles/commit/d34094723d7e8a9ec54aac4c6f0ec7bcc0205aa4))
+
 ## [2.9.1](https://github.com/fernandoataoldotcom/github_dotfiles/compare/v2.9.0...v2.9.1) (2026-11-26)
 
 
