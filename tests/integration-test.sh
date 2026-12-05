@@ -463,10 +463,14 @@ FA="$A/.git/claude-memory-sync-failed"; FB="$B/.git/claude-memory-sync-failed"
   && pass "sync and guard pin the same gitleaks image" || fail "the two gitleaks pins differ"
 CLAUDE_MEMORY_DIR="$A" "$SYNC" push 2>/dev/null; before="$(git -C "$FAKE_MEMORY_REMOTE" rev-parse main)"
 # A NUL byte makes git treat the file as binary: the scan must still see its lines.
-printf 'token=FAKE_SECRET\n\000\n' > "$A/memory/leak.md"
+printf 'token=FAKE_SECRET\n\000\n' > "$A/memory/leak.md"; echo fine > "$A/memory/fine.md"
 CLAUDE_MEMORY_DIR="$A" "$SYNC" push 2>/dev/null
-[ "$(git -C "$FAKE_MEMORY_REMOTE" rev-parse main)" = "$before" ] && grep -q 'gitleaks found a secret.*memory/leak.md' "$FA" \
-  && pass "secret in memory (in a file git calls binary): push held, file named" || fail "secret push: $(cat "$FA" 2>/dev/null)"
+[ "$(git -C "$FAKE_MEMORY_REMOTE" rev-parse main)" = "$before" ] && grep -q 'gitleaks found a secret.*(in: memory/leak.md)' "$FA" \
+  && pass "secret in memory (in a file git calls binary): push held, only that file named" || fail "secret push: $(cat "$FA" 2>/dev/null)"
+url="$(git -C "$A" remote get-url origin)"; git -C "$A" remote set-url origin "$WORK/offline.git"
+CLAUDE_MEMORY_DIR="$A" "$SYNC" pull 2>/dev/null
+grep -q '^push held: gitleaks' "$FA" && pass "a failed pull does not overwrite a held secret" || fail "held secret overwritten: $(cat "$FA")"
+git -C "$A" remote set-url origin "$url"
 out="$(cd "$WORK/novcs" && CLAUDE_MEMORY_SURFACE=Code CLAUDE_MEMORY_DIR="$A" "$SYNC" start 2>/dev/null)"
 grep -q 'WARNING: memory is not syncing.*Tell the user.*gitleaks found a secret' <<<"$out" \
   && pass "start reports the held push to the session" || fail "start printed: $out"
@@ -493,6 +497,14 @@ grep -q "rebase onto the remote failed.*CONFLICT.*pull --rebase', resolve the co
   && pass "conflicting edits on two VMs: recorded with git's reason and how to fix it" || fail "conflict: $(cat "$FB" 2>/dev/null)"
 git -C "$B" fetch -q; git -C "$B" reset -q --hard '@{u}'; CLAUDE_MEMORY_DIR="$B" "$SYNC" push 2>/dev/null
 [ ! -e "$FB" ] && pass "nothing left to push: warning cleared" || fail "warning stayed: $(cat "$FB")"
+url="$(git -C "$B" remote get-url origin)"; git -C "$B" remote set-url origin "$WORK/offline.git"
+CLAUDE_MEMORY_DIR="$B" "$SYNC" pull 2>/dev/null; grep -q '^pull failed, using the local copy' "$FB" \
+  && pass "offline pull: recorded" || fail "offline pull: $(cat "$FB" 2>/dev/null)"
+git -C "$B" remote set-url origin "$url"; CLAUDE_MEMORY_DIR="$B" "$SYNC" pull 2>/dev/null
+[ ! -e "$FB" ] && pass "the next successful pull clears a pull failure" || fail "stale pull warning: $(cat "$FB")"
+git init -q --bare "$WORK/empty-remote.git"; git clone -q "$WORK/empty-remote.git" "$WORK/vmC" 2>/dev/null
+CLAUDE_MEMORY_DIR="$WORK/vmC" "$SYNC" pull 2>/dev/null
+[ ! -e "$WORK/vmC/.git/claude-memory-sync-failed" ] && pass "empty remote, no upstream yet: no warning" || fail "empty remote warned: $(cat "$WORK/vmC/.git/claude-memory-sync-failed")"
 
 note "claude-memory-sync: Claude Code version check"
 vbin="$WORK/vbin"; mkdir -p "$vbin" "$WORK/novcs"

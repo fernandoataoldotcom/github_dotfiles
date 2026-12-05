@@ -71,10 +71,16 @@ commit_local() {
 }
 
 # push-async runs detached with stderr discarded, so a failed sync is also recorded here.
-# `start` prints it into the session, and only a sync that leaves nothing unpushed
-# clears it, so a held push keeps being reported until someone fixes it.
+# `start` prints it into the session. A sync that leaves nothing unpushed clears it, and a
+# successful pull clears a pull failure, so a held push keeps being reported until fixed.
 FAILED="${DIR}/.git/claude-memory-sync-failed"
-failed() { print -r -- "$1" > "$FAILED" 2>/dev/null; warn "$1"; }
+failed() {
+  # A secret held back outranks any later failure: its record names the files and the fix.
+  if [[ "$1" != "push held:"* && -s "$FAILED" && "$(<"$FAILED")" == "push held: gitleaks"* ]]; then
+    warn "$1"; return 0
+  fi
+  print -r -- "$1" > "$FAILED" 2>/dev/null; warn "$1"
+}
 # The line of git's output that says what went wrong; a timeout prints nothing.
 reason() {
   local l; l="$(print -r -- "$1" | grep -a -m1 -E '^(fatal|error|CONFLICT)')"
@@ -94,13 +100,20 @@ rebase_on_remote() {
 pull() {
   surface_warn
   commit_local
-  rebase_on_remote || failed "pull failed, using the local copy: ${SYNC_ERR}"
+  if rebase_on_remote; then
+    [[ -s "$FAILED" && "$(<"$FAILED")" == "pull failed"* ]] && rm -f "$FAILED"
+  elif ! g rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
+    # An empty remote or a clone without a tracking branch: the first push sets it up.
+    warn "pull failed (no upstream yet; the first push sets one): ${SYNC_ERR}"
+  else
+    failed "pull failed, using the local copy: ${SYNC_ERR}"
+  fi
 }
 
 # Same pinned image as the gitleaks guard (~/.claude/hooks/gitleaks-guard.sh); the test
 # checks the two pins match. That hook only sees git commands Claude runs, not this script.
 GITLEAKS_IMAGE="ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
-# Secret-scan the commits no remote has yet. Fails closed: no scan, no push.
+# Secret-scan the commits no remote has yet. Fails closed: no complete scan, no push.
 scan_unpushed() {
   if ! command -v docker >/dev/null 2>&1; then
     failed "push held: the secret scan needs docker, which is not installed."; return 1
@@ -109,18 +122,37 @@ scan_unpushed() {
   if ! timeout 20 docker info >/dev/null 2>&1 </dev/null; then
     failed "push held: the secret scan needs docker, and the Docker daemon is not reachable."; return 1
   fi
-  # -a: one NUL byte would otherwise turn grep's output into "binary file matches".
+  # Added lines to a file first, so a git log that fails or times out holds the push instead
+  # of handing gitleaks a cut-off stream. --text and -a: a NUL byte would otherwise turn
+  # git's output into "Binary files differ" and grep's into "binary file matches".
+  local stream report rc where fix
+  stream="$(mktemp)" || { failed "push held: the secret scan could not create a temp file."; return 1; }
+  chmod 600 "$stream"
+  g log -p --text --no-color HEAD --not --remotes | grep -a '^+' > "$stream"
+  if (( pipestatus[1] )); then
+    rm -f "$stream"; failed "push held: could not read the unpushed commits for the secret scan."; return 1
+  fi
   # A long timeout: a VM's first scan also pulls the image.
-  local rc
-  g log -p --text --no-color HEAD --not --remotes | grep -a '^+' \
-    | timeout 300 docker run --rm -i --network none "$GITLEAKS_IMAGE" stdin \
-        --redact --no-banner --log-level error >/dev/null 2>&1
+  report="$(timeout 300 docker run --rm -i --network none "$GITLEAKS_IMAGE" stdin --redact --no-banner \
+    --log-level error --report-format json --report-path - < "$stream" 2>/dev/null)"
   rc=$?
   case $rc in
-    (0) return 0 ;;
-    (1) failed "push held: gitleaks found a secret in unpushed memory (files: ${(j:, :)${(f)$(g log --name-only --format= HEAD --not --remotes | sort -u)}}). Do not open or print these files. With the user: remove the secret, run 'git -C ${DIR} reset --soft @{u}' so the commits that hold it are made again, and the next sync scans again." ;;
+    (0) rm -f "$stream"; return 0 ;;
+    (1)
+      # Each finding's line in the stream, traced back to the last file header above it.
+      where="$(jq -r '.[] | .StartLine' <<<"$report" 2>/dev/null | while read -r n; do
+        head -n "$n" "$stream" | grep -a '^+++ ' | tail -1 | sed 's#^+++ [ab]/##'
+      done | sort -u)"
+      if g rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
+        fix="run 'git -C ${DIR} reset --soft @{u}' so the commits that hold it are made again"
+      else
+        fix="rewrite the unpushed commits without it (this clone has no upstream, so there is no @{u} to reset to)"
+      fi
+      where="${(j:, :)${(f)where}}"
+      failed "push held: gitleaks found a secret in unpushed memory (in: ${where:-a file the report did not name}). Do not open or print these files. With the user: remove the secret, ${fix}, and the next sync scans again." ;;
     (*) failed "push held: the secret scan failed to run (exit ${rc})." ;;
   esac
+  rm -f "$stream"
   return 1
 }
 
@@ -404,9 +436,10 @@ prompt_check() {
   priority_check "$sdir"
 }
 
-# One sync at a time; a lock left by a crashed run is cleared after 5 minutes.
+# One sync at a time; a lock left by a crashed run is cleared after 10 minutes, longer
+# than a push can take (the secret scan alone may run 5 minutes while it pulls the image).
 locked() {
-  [[ -n "$(find "$LOCK" -maxdepth 0 -mmin +5 2>/dev/null)" ]] && rmdir "$LOCK" 2>/dev/null
+  [[ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ]] && rmdir "$LOCK" 2>/dev/null
   mkdir "$LOCK" 2>/dev/null || return 0
   "$@"
   rmdir "$LOCK" 2>/dev/null

@@ -71,7 +71,7 @@ for t in "${!scan[@]}"; do
   git -C "$t" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue   # git itself will fail
   command -v docker >/dev/null 2>&1 || { echo "Blocked: the secret scan needs docker." >&2; exit 2; }
   # With no daemon the docker CLI exits 1, the code gitleaks uses for a finding.
-  docker info >/dev/null 2>&1 </dev/null \
+  timeout 20 docker info >/dev/null 2>&1 </dev/null \
     || { echo "Blocked: the secret scan needs docker, and the Docker daemon is not reachable." >&2; exit 2; }
 
   # Added lines only, keeping "+++ <file>" headers so findings can be traced to a file.
