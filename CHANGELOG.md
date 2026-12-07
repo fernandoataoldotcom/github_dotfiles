@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.1](https://github.com/fernandoataoldotcom/github_dotfiles/compare/v2.10.0...v2.10.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **memory-sync:** log fewer false misses in the notes-load log ([#39](https://github.com/fernandoataoldotcom/github_dotfiles/issues/39)) ([21b7ca9](https://github.com/fernandoataoldotcom/github_dotfiles/commit/21b7ca9938a04ac2de30e5185bebfa24e53576f1))
+
 ## [2.10.0](https://github.com/fernandoataoldotcom/github_dotfiles/compare/v2.9.1...v2.10.0) (2026-12-05)
 
 
