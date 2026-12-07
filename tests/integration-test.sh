@@ -572,7 +572,7 @@ tch t1 Bash / "" "echo hi > out.txt" >/dev/null
 tch t1 Bash / "" "ls > /dev/null; echo x >> /tmp/a; echo y | tee /tmp/b; echo 'a -> b'" >/dev/null
 log="$(cat "$A"/logs/notes-loads/*.log)"
 [ "$(grep -c $'\tt1\t' <<<"$log")" = 3 ] && grep -q $'\tglueops-marketing/website\tRead\t.*/website$' <<<"$log" \
-  && grep -q $'\t-\tBash-unresolved\t/: .*> out.txt$' <<<"$log" && pass "log: one line per load and one for an unresolved Bash write" || fail "log: $log"
+  && grep -q $'\t-\tBash-unresolved\t/: redirect$' <<<"$log" && pass "log: one line per load and one for an unresolved Bash write" || fail "log: $log"
 [ -z "$(tch '../escape' Read "$ws" "$ws/website/a" "")" ] && [ ! -e "$WORK/cache/claude-memory-sync/escape" ] \
   && pass "unsafe session id: ignored" || fail "unsafe session id accepted"
 (cd "$ws" && echo '{"session_id":"t1","source":"resume"}' | "$SYNC" start >/dev/null)

@@ -319,10 +319,17 @@ touch_repo() {
   for c in "${cands[@]}"; do root="$(repo_root "$c")" && roots+=("$root"); done
   if (( ! ${#roots} )) && [[ "$tool" == Bash ]]; then
     # Writes to /tmp and /dev are never in a repo, so they are not misses. Only the
-    # matched write is logged, not the command, which may hold anything.
+    # folder and the kind of write are logged: no text from the command, which may
+    # hold a secret, and the log is pushed.
     local w; w="$(sed -E "s@(>>?|tee( -a)?)[[:space:]]*[\"']?/(tmp|dev)/[^[:space:];|&)]*@@g" <<<"$cmd")"
     if [[ "$w" =~ '(git (add|commit|push|mv|rm)|sed -i|tee [^[:space:];|&]+|(^|[^0-9&=-])>>?[[:space:]]*[^[:space:];|&>=]+)' ]]; then
-      log_load "-" Bash-unresolved "$sid" "${cwd}: ${MATCH[1,120]}"
+      local kind=redirect
+      case "$MATCH" in
+        (git*) kind=git ;;
+        (sed*) kind="sed -i" ;;
+        (tee*) kind=tee ;;
+      esac
+      log_load "-" Bash-unresolved "$sid" "${cwd}: ${kind}"
     fi
   fi
   local own
