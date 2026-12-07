@@ -230,7 +230,7 @@ mark() { [[ -n "$1" ]] && mkdir -p "$1" 2>/dev/null && print -r -- "$3" > "$1/${
 log_load() {
   local host="${${HOST:-unknown}//[^A-Za-z0-9._-]/_}" d="${DIR}/logs/notes-loads"
   mkdir -p "$d" 2>/dev/null || return 0
-  print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ)	${host}	${SURFACE:-none}	${3[1,8]}	$1	$2" \
+  print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ)	${host}	${SURFACE:-none}	${3[1,8]}	$1	$2	${4//[$'\t\n']/ }" \
     >> "$d/${host}-$(date -u +%Y-%m).log"
 }
 
@@ -317,8 +317,13 @@ touch_repo() {
   fi
   local c root key out="" used=0 text; local -aU roots=()
   for c in "${cands[@]}"; do root="$(repo_root "$c")" && roots+=("$root"); done
-  if (( ! ${#roots} )) && [[ "$tool" == Bash && "$cmd" =~ '(git (add|commit|push|mv|rm)|sed -i|tee |[^0-9&]>)' ]]; then
-    log_load "-" Bash-unresolved "$sid"
+  if (( ! ${#roots} )) && [[ "$tool" == Bash ]]; then
+    # Writes to /tmp and /dev are never in a repo, so they are not misses. Only the
+    # matched write is logged, not the command, which may hold anything.
+    local w; w="$(sed -E "s@(>>?|tee( -a)?)[[:space:]]*[\"']?/(tmp|dev)/[^[:space:];|&)]*@@g" <<<"$cmd")"
+    if [[ "$w" =~ '(git (add|commit|push|mv|rm)|sed -i|tee [^[:space:];|&]+|(^|[^0-9&=-])>>?[[:space:]]*[^[:space:];|&>=]+)' ]]; then
+      log_load "-" Bash-unresolved "$sid" "${cwd}: ${MATCH[1,120]}"
+    fi
   fi
   local own
   for root in "${roots[@]}"; do
@@ -332,7 +337,7 @@ touch_repo() {
     # Two repos in one call could pass the cap together; the rest load on a later call.
     (( used + ${#text} > NOTES_MAX + 1000 )) && continue
     out+="${out:+$'\n\n'}${text}"; (( used += ${#text} ))
-    mark "$sdir" "$root" "$key"; log_load "$key" "$tool" "$sid"
+    mark "$sdir" "$root" "$key"; log_load "$key" "$tool" "$sid" "$root"
   done
   [[ -n "$out" ]] || return 0
   jq -cn --arg ctx "Project notes for a repo this session is now working in:"$'\n\n'"${out}" \
